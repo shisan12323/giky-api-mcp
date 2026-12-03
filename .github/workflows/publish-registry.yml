@@ -1,0 +1,75 @@
+name: Publish Giky API MCP Registry manifest
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+jobs:
+  publish:
+    if: github.repository == 'shisan12323/giky-api-mcp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Publish checked remote manifest
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          registry = "https://registry.modelcontextprotocol.io"
+
+          class RejectRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(RejectRedirect())
+
+          def request(url, *, token=None, payload=None):
+              headers = {"Accept": "application/json", "User-Agent": "Giky-MCP-Registration/1.0"}
+              if token:
+                  headers["Authorization"] = "Bearer " + token
+              if payload is not None:
+                  headers["Content-Type"] = "application/json"
+              data = json.dumps(payload).encode() if payload is not None else None
+              with opener.open(urllib.request.Request(url, data=data, headers=headers), timeout=20) as response:
+                  return json.load(response)
+
+          sha = os.environ["GITHUB_SHA"]
+          manifest = request(f"https://raw.githubusercontent.com/shisan12323/giky-api-mcp/{sha}/server.json")
+          assert manifest["name"] == "io.github.shisan12323/giky-api"
+          assert manifest["version"] == "1.0.0"
+          assert manifest["remotes"] == [{"type": "streamable-http", "url": "https://gikyapi.com/mcp"}]
+          escaped_name = urllib.parse.quote(manifest["name"], safe="")
+          try:
+              existing = request(f"{registry}/v0.1/servers/{escaped_name}/versions/{manifest['version']}")
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+          else:
+              print("This version is already visible. No publication request was sent.")
+              raise SystemExit(0)
+
+          oidc_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          separator = "&" if "?" in oidc_url else "?"
+          oidc_token = request(
+              oidc_url + separator + urllib.parse.urlencode({"audience": registry}),
+              token=os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+          )["value"]
+          registry_token = request(
+              registry + "/v0.1/auth/github-oidc",
+              payload={"oidc_token": oidc_token},
+          )["registry_token"]
+          print("GitHub publisher identity verified. Sending one Registry publication request.", flush=True)
+          try:
+              result = request(registry + "/v0.1/publish", token=registry_token, payload=manifest)
+          except urllib.error.HTTPError as error:
+              fields = json.load(error)
+              print(f"Registry HTTP {error.code}: {fields.get('title', 'request error')} {fields.get('detail', '')}")
+              raise SystemExit(1)
+          public = result.get("server", result)
+          assert public["name"] == manifest["name"]
+          print(f"Registry accepted {public['name']} {public['version']}.")
+          PY
